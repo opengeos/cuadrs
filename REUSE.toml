@@ -7,5 +7,5 @@ SPDX-PackageDownloadLocation = "https://github.com/opengeos/stratia"
 [[annotations]]
 path = "**"
 precedence = "closest"
-SPDX-FileCopyrightText = "Copyright (c) 2026 Open Geospatial Solutions"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Stratia contributors"
 SPDX-License-Identifier = "MIT"

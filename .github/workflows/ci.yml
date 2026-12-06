@@ -1,0 +1,263 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The merge queue's commit: main's ruleset requires this workflow's checks on it.
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI restores dependencies; per-checkout incremental state is larger and not reused.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # Whether the Rust jobs build: not while the repository has no Cargo workspace; otherwise on every
+  # push to main and merge queue commit, and for pull requests unless they change only
+  # documentation, licensing metadata or other workflows. When the file list is unavailable, they
+  # build. The Rust jobs run either way, so that their required checks always report.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.pick.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: /Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -f Cargo.toml ]; then
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=No Cargo workspace::The Rust jobs have nothing to build yet."
+            exit 0
+          fi
+          if [ "$EVENT" != pull_request ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The paths a file was renamed from count too.
+          if ! files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" -q '.[] | .filename, (.previous_filename // empty)'); then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The files API lists at most 3000 files: a longer list may be incomplete.
+          if [ "$(echo "$files" | wc -l)" -ge 3000 ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$files"
+          # The files that cannot change what the Rust jobs check. ci.yml can.
+          skip='^(docs/|LICENSES/|\.github/|[^/]+\.md$|REUSE\.toml$|CITATION\.cff$)'
+          keep='^\.github/workflows/ci\.yml$'
+          if echo "$files" | grep -Evq "$skip" || echo "$files" | grep -Eq "$keep"; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Rust jobs skipped::No file they depend on changed."
+          fi
+
+  # REUSE (https://reuse.software): every file states its copyright and licence, in an SPDX
+  # header (files derived from other projects) or in REUSE.toml.
+  reuse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: fsfe/reuse-action@v6
+
+  # Known vulnerabilities (RustSec advisories) in the crates Cargo.lock pins, on every pull request
+  # and push: advisories are published without the code changing. Unmaintained and unsound crates
+  # are listed without failing it. It compiles nothing, so it has no cache. Not a required check.
+  audit:
+    name: RustSec advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: lock
+        run: |
+          if [ -f Cargo.lock ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No Cargo.lock yet: nothing to audit."
+          fi
+      - if: steps.lock.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      # The latest release: an older one can fail to read newer advisories.
+      - if: steps.lock.outputs.present == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - if: steps.lock.outputs.present == 'true'
+        run: cargo audit
+
+  # Linux only: other platforms are not required checks.
+  check:
+    name: ${{ matrix.os }}
+    needs: changes
+    # Also when the changes job failed, and then the steps run: the check must report either way.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    env:
+      BUILD: ${{ needs.changes.outputs.rust != 'false' }}
+    steps:
+      - if: env.BUILD != 'true'
+        run: echo "::notice::Nothing to build (see the changes job)."
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@v7
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: env.BUILD == 'true'
+        run: cargo fmt --all -- --check
+      - if: env.BUILD == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: env.BUILD == 'true'
+        run: cargo test --workspace
+
+  msrv:
+    name: MSRV (Rust 1.90)
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      BUILD: ${{ needs.changes.outputs.rust != 'false' }}
+    steps:
+      - if: env.BUILD != 'true'
+        run: echo "::notice::Nothing to build (see the changes job)."
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@v7
+      # The `rust-version` of Cargo.toml: keep the two in step, and this job's name in main's
+      # required checks. It is an input, not the action's ref, which Dependabot would update as if
+      # it were the action's version.
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.90"
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: env.BUILD == 'true'
+        run: cargo check --workspace --all-targets --locked
+
+  api-docs:
+    name: API docs and packaging
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      BUILD: ${{ needs.changes.outputs.rust != 'false' }}
+    steps:
+      - if: env.BUILD != 'true'
+        run: echo "::notice::Nothing to build (see the changes job)."
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@v7
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@v2
+      - name: Documentation builds without warnings
+        if: env.BUILD == 'true'
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: Doctests
+        if: env.BUILD == 'true'
+        run: cargo test --workspace --doc
+      - name: The crates package and verify
+        if: env.BUILD == 'true'
+        run: cargo publish --workspace --dry-run --locked
+      - name: The crates carry the licence text
+        if: env.BUILD == 'true'
+        run: |
+          set -o pipefail
+          names=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.publish == null or (.publish | length) > 0) | .name')
+          for name in $names; do
+            cargo package --list --locked -p "$name" > package.list
+            grep -qxE 'LICEN[CS]E([-.][A-Za-z0-9.-]+)?' package.list || { echo "::error::the $name package carries no LICENSE file"; exit 1; }
+          done
+
+  wasm:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      BUILD: ${{ needs.changes.outputs.rust != 'false' }}
+    steps:
+      - if: env.BUILD != 'true'
+        run: echo "::notice::Nothing to build (see the changes job)."
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@v7
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: env.BUILD == 'true'
+        run: cargo build --workspace --target wasm32-unknown-unknown
+
+  # The cargo features: each builds on its own, and so does the core without them, natively and for
+  # WebAssembly; and no build needs a C compiler.
+  features:
+    name: Cargo features
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      BUILD: ${{ needs.changes.outputs.rust != 'false' }}
+    steps:
+      - if: env.BUILD != 'true'
+        run: echo "::notice::Nothing to build (see the changes job)."
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@v7
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: env.BUILD == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-hack
+      - name: Each feature on its own, and none
+        if: env.BUILD == 'true'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo hack check --workspace --each-feature --no-dev-deps
+      - name: Each feature on its own, and none, for WebAssembly
+        if: env.BUILD == 'true'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo hack check --workspace --each-feature --no-dev-deps --target wasm32-unknown-unknown
+      - name: No C dependency
+        if: env.BUILD == 'true'
+        run: |
+          set -o pipefail
+          for target in x86_64-unknown-linux-gnu wasm32-unknown-unknown; do
+            crates=$(cargo tree --workspace --all-features -e normal,build --target "$target" --prefix none | cut -d' ' -f1 | sort -u)
+            # Pure-Rust crates whose names end in -sys are not C dependencies.
+            found=$(echo "$crates" | grep -E '^(cc|cmake|bindgen|pkg-config|cxx-build)$|-sys$' | grep -vE '^(js|web|linux-raw)-sys$' || true)
+            if [ -n "$found" ]; then echo "::error::C build dependencies for $target: $found"; exit 1; fi
+          done

@@ -1,0 +1,16 @@
+[package]
+name = "cuadrs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Pure-Rust labeled N-dimensional arrays and multi-dimensional datasets"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/opengeos/cuadrs"
+homepage = "https://github.com/opengeos/cuadrs"
+documentation = "https://docs.rs/cuadrs"
+keywords = ["arrays", "data", "ndarray", "rust"]
+categories = ["data-structures", "science"]
+
+[lib]
+path = "src/lib.rs"

@@ -1,11 +1,11 @@
 version = 1
-SPDX-PackageName = "stratia"
-SPDX-PackageDownloadLocation = "https://github.com/opengeos/stratia"
+SPDX-PackageName = "cuadrs"
+SPDX-PackageDownloadLocation = "https://github.com/opengeos/cuadrs"
 
-# stratia's own files. Files derived from other projects carry their own SPDX headers, which take
+# cuadrs's own files. Files derived from other projects carry their own SPDX headers, which take
 # precedence: the upstream copyright lines, the licences and the sources they derive from.
 [[annotations]]
 path = "**"
 precedence = "closest"
-SPDX-FileCopyrightText = "Copyright (c) 2026 Stratia contributors"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Cuadrs contributors"
 SPDX-License-Identifier = "MIT"
